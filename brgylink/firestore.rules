@@ -1,0 +1,502 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        ('email_verified' in request.auth.token && request.auth.token.email_verified == true) ||
+        (
+          'firebase' in request.auth.token &&
+          'sign_in_provider' in request.auth.token.firebase &&
+          request.auth.token.firebase.sign_in_provider == 'phone' &&
+          'phone_number' in request.auth.token &&
+          request.auth.token.phone_number is string &&
+          request.auth.token.phone_number.size() >= 7
+        )
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Developer (App Owner): assigns/revokes Barangay Managers, does not run daily barangay desk
+    function isDeveloper() {
+      return isSignedIn()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email == 'tandinganjrj@gmail.com';
+    }
+
+    // Barangay Manager (Secretary / Staff): sees all requests inside the app & updates statuses
+    function isManager() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isValidUidList(arr) {
+      return arr is list
+        && arr.size() <= 10
+        && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserPublic(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'purok', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'purok', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.purok is string && data.purok.size() >= 1 && data.purok.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'phone', 'streetAddress', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'streetAddress', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 160
+        && data.phone is string && data.phone.size() <= 32
+        && data.streetAddress is string && data.streetAddress.size() <= 240
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, adminId) {
+      return data.keys().hasAll(['uid', 'role', 'displayName', 'contactLabel', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'role', 'displayName', 'contactLabel', 'createdAt'])
+        && data.uid is string && data.uid == adminId && isValidId(data.uid)
+        && data.role is string && data.role in ['manager', 'secretary', 'captain', 'staff']
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.contactLabel is string && data.contactLabel.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPortalConfig(data, cfgId) {
+      return data.keys().hasAll(['configId', 'managerUids', 'updatedAt'])
+        && data.keys().hasOnly(['configId', 'managerUids', 'updatedAt'])
+        && data.configId is string && data.configId == cfgId && cfgId == 'public'
+        && isValidUidList(data.managerUids)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManagerRequest(data, reqUid) {
+      return data.keys().hasAll(['uid', 'applicantName', 'roleTitle', 'contactInfo', 'status', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'applicantName', 'roleTitle', 'contactInfo', 'status', 'createdAt'])
+        && data.uid is string && data.uid == reqUid && isValidId(data.uid)
+        && data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120
+        && data.roleTitle is string && data.roleTitle.size() >= 2 && data.roleTitle.size() <= 80
+        && data.contactInfo is string && data.contactInfo.size() <= 120
+        && data.status is string && data.status == 'pending'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDocumentRequest(data, reqId) {
+      return data.keys().hasAll([
+          'requestId', 'residentUid', 'residentName', 'purok', 'contactNumber',
+          'documentType', 'purpose', 'incidentDetails', 'idType', 'idNumber',
+          'idImageDataUrl', 'paymentMethod', 'paymentStatus', 'paymentReference',
+          'feeAmount', 'status', 'staffRemarks', 'controlNumber', 'managerUids',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'requestId', 'residentUid', 'residentName', 'purok', 'contactNumber',
+          'documentType', 'purpose', 'incidentDetails', 'idType', 'idNumber',
+          'idImageDataUrl', 'paymentMethod', 'paymentStatus', 'paymentReference',
+          'feeAmount', 'status', 'staffRemarks', 'controlNumber', 'managerUids',
+          'createdAt', 'updatedAt'
+        ])
+        && data.requestId is string && data.requestId == reqId && data.requestId.size() >= 4 && data.requestId.size() <= 64 && data.requestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.residentUid is string && isValidId(data.residentUid)
+        && data.residentName is string && data.residentName.size() >= 2 && data.residentName.size() <= 120
+        && data.purok is string && data.purok.size() >= 2 && data.purok.size() <= 80
+        && data.contactNumber is string && data.contactNumber.size() >= 7 && data.contactNumber.size() <= 32
+        && data.documentType is string && data.documentType in [
+          'Barangay Clearance',
+          'Certificate of Indigency',
+          'Certificate of Residency',
+          'Blotter / Incident Report'
+        ]
+        && data.purpose is string && data.purpose.size() >= 3 && data.purpose.size() <= 500
+        && data.incidentDetails is string && data.incidentDetails.size() <= 1500
+        && data.idType is string && data.idType.size() >= 2 && data.idType.size() <= 60
+        && data.idNumber is string && data.idNumber.size() >= 2 && data.idNumber.size() <= 60
+        && data.idImageDataUrl is string && data.idImageDataUrl.size() >= 20 && data.idImageDataUrl.size() <= 350000
+        && data.paymentMethod is string && data.paymentMethod in [
+          'GCash',
+          'Maya',
+          'Cash on Pickup',
+          'Fee Exempt (Indigency)'
+        ]
+        && data.paymentStatus is string && data.paymentStatus in [
+          'Unpaid',
+          'Pending Verification',
+          'Paid',
+          'Waived'
+        ]
+        && data.paymentReference is string && data.paymentReference.size() <= 80
+        && (data.feeAmount is int || data.feeAmount is float) && data.feeAmount >= 0 && data.feeAmount <= 10000
+        && data.status is string && data.status in [
+          'Submitted',
+          'Processing',
+          'Ready for Pickup',
+          'Approved for Download',
+          'Completed',
+          'Cancelled'
+        ]
+        && data.staffRemarks is string && data.staffRemarks.size() <= 400
+        && data.controlNumber is string && data.controlNumber.size() >= 4 && data.controlNumber.size() <= 40
+        && isValidUidList(data.managerUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data, annId) {
+      return data.keys().hasAll([
+          'announcementId', 'title', 'category', 'summary', 'affectedAreas',
+          'scheduleLabel', 'priority', 'authorUid', 'authorName', 'publishedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'announcementId', 'title', 'category', 'summary', 'affectedAreas',
+          'scheduleLabel', 'priority', 'authorUid', 'authorName', 'publishedAt', 'updatedAt'
+        ])
+        && data.announcementId is string && data.announcementId == annId && data.announcementId.size() >= 4 && data.announcementId.size() <= 64 && data.announcementId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 4 && data.title.size() <= 140
+        && data.category is string && data.category in [
+          'Water Interruption',
+          'Power Advisory',
+          'Sangguniang Barangay',
+          'Clean-Up Drive',
+          'Health & Safety'
+        ]
+        && data.summary is string && data.summary.size() >= 10 && data.summary.size() <= 600
+        && data.affectedAreas is string && data.affectedAreas.size() >= 2 && data.affectedAreas.size() <= 200
+        && data.scheduleLabel is string && data.scheduleLabel.size() >= 2 && data.scheduleLabel.size() <= 120
+        && data.priority is string && data.priority in ['Urgent', 'Advisory', 'Community']
+        && data.authorUid is string && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 100
+        && data.publishedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data, notifId) {
+      return data.keys().hasAll([
+          'notificationId', 'recipientUid', 'title', 'body', 'type',
+          'relatedRequestId', 'isRead', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'notificationId', 'recipientUid', 'title', 'body', 'type',
+          'relatedRequestId', 'isRead', 'createdAt'
+        ])
+        && data.notificationId is string && data.notificationId == notifId && data.notificationId.size() >= 4 && data.notificationId.size() <= 64 && data.notificationId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.recipientUid is string && isValidId(data.recipientUid)
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 140
+        && data.body is string && data.body.size() >= 3 && data.body.size() <= 400
+        && data.type is string && data.type in ['status_update', 'payment_verified', 'announcement']
+        && data.relatedRequestId is string && data.relatedRequestId.size() <= 64
+        && data.isRead is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBarangaySettings(data, settingId) {
+      return data.keys().hasAll([
+          'settingId', 'barangayName', 'municipalityProvince', 'hallName',
+          'officeHours', 'pickupWindows', 'treasuryGcashNumber', 'treasuryAccountLabel',
+          'emergencyHotline', 'punongBarangayName', 'ordinanceLabel', 'sessionSchedule',
+          'mediationSchedule', 'heroKicker', 'heroHeadline', 'heroDescription',
+          'cleanupTitle', 'cleanupSchedule', 'cleanupDescription', 'puroks',
+          'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId', 'barangayName', 'municipalityProvince', 'hallName',
+          'officeHours', 'pickupWindows', 'treasuryGcashNumber', 'treasuryAccountLabel',
+          'emergencyHotline', 'punongBarangayName', 'ordinanceLabel', 'sessionSchedule',
+          'mediationSchedule', 'heroKicker', 'heroHeadline', 'heroDescription',
+          'cleanupTitle', 'cleanupSchedule', 'cleanupDescription', 'puroks',
+          'updatedByUid', 'updatedAt'
+        ])
+        && data.settingId is string && data.settingId == settingId && settingId == 'info'
+        && data.barangayName is string && data.barangayName.size() >= 2 && data.barangayName.size() <= 120
+        && data.municipalityProvince is string && data.municipalityProvince.size() >= 2 && data.municipalityProvince.size() <= 120
+        && data.hallName is string && data.hallName.size() >= 2 && data.hallName.size() <= 160
+        && data.officeHours is string && data.officeHours.size() >= 2 && data.officeHours.size() <= 120
+        && data.pickupWindows is string && data.pickupWindows.size() <= 160
+        && data.treasuryGcashNumber is string && data.treasuryGcashNumber.size() <= 40
+        && data.treasuryAccountLabel is string && data.treasuryAccountLabel.size() <= 120
+        && data.emergencyHotline is string && data.emergencyHotline.size() <= 40
+        && data.punongBarangayName is string && data.punongBarangayName.size() >= 2 && data.punongBarangayName.size() <= 120
+        && data.ordinanceLabel is string && data.ordinanceLabel.size() <= 140
+        && data.sessionSchedule is string && data.sessionSchedule.size() <= 120
+        && data.mediationSchedule is string && data.mediationSchedule.size() <= 120
+        && data.heroKicker is string && data.heroKicker.size() <= 160
+        && data.heroHeadline is string && data.heroHeadline.size() <= 200
+        && data.heroDescription is string && data.heroDescription.size() <= 400
+        && data.cleanupTitle is string && data.cleanupTitle.size() <= 140
+        && data.cleanupSchedule is string && data.cleanupSchedule.size() <= 120
+        && data.cleanupDescription is string && data.cleanupDescription.size() <= 400
+        && data.puroks is list && data.puroks.size() >= 1 && data.puroks.size() <= 20
+        && data.puroks[0] is string && data.puroks[0].size() >= 1 && data.puroks[0].size() <= 80
+        && data.updatedByUid is string && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBarangayMedia(data, mediaId) {
+      return data.keys().hasAll([
+          'mediaId', 'imageUrl', 'caption', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'mediaId', 'imageUrl', 'caption', 'updatedByUid', 'updatedAt'
+        ])
+        && data.mediaId is string && data.mediaId == mediaId && mediaId in ['hero', 'cleanup', 'seal', 'backdrop']
+        && data.imageUrl is string && data.imageUrl.size() <= 350000
+        && data.caption is string && data.caption.size() <= 160
+        && data.updatedByUid is string && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Admins (Barangay Managers): Read by self, other manager, or developer; managed strictly by Developer
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isDeveloper() || isManager());
+      allow list: if isDeveloper();
+      allow create, update: if isDeveloper()
+        && isValidId(adminId)
+        && isValidAdminRecord(incoming(), adminId)
+        && incoming().createdAt == request.time;
+      allow delete: if isDeveloper() && isValidId(adminId);
+    }
+
+    // Non-PII Portal Configuration (active manager UIDs list for request routing)
+    match /portalConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'public';
+      allow list: if false;
+      allow create, update: if isDeveloper()
+        && isValidId(configId)
+        && configId == 'public'
+        && isValidPortalConfig(incoming(), configId)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Barangay Public Identity & Information (editable exclusively by Developer)
+    match /barangaySettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'info';
+      allow list: if false;
+      allow create, update: if isDeveloper()
+        && isValidId(settingId)
+        && settingId == 'info'
+        && isValidBarangaySettings(incoming(), settingId)
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isDeveloper() && isValidId(settingId) && settingId == 'info';
+    }
+
+    // Barangay Background Images & Official Seal (editable exclusively by Developer)
+    match /barangayMedia/{mediaId} {
+      allow get: if isValidId(mediaId) && mediaId in ['hero', 'cleanup', 'seal', 'backdrop'];
+      allow list: if false;
+      allow create, update: if isDeveloper()
+        && isValidId(mediaId)
+        && mediaId in ['hero', 'cleanup', 'seal', 'backdrop']
+        && isValidBarangayMedia(incoming(), mediaId)
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isDeveloper()
+        && isValidId(mediaId)
+        && mediaId in ['hero', 'cleanup', 'seal', 'backdrop'];
+    }
+
+    // Manager Access Requests (Staff applies once -> Developer approves)
+    match /managerRequests/{requestUid} {
+      allow get: if isValidId(requestUid) && (isOwner(requestUid) || isDeveloper());
+      allow list: if isDeveloper();
+      allow create, update: if isVerifiedUser()
+        && isValidId(requestUid)
+        && isOwner(requestUid)
+        && isValidManagerRequest(incoming(), requestUid)
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(requestUid) && (isOwner(requestUid) || isDeveloper());
+    }
+
+    // Public User Profiles (non-PII)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isManager());
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPublic(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserPublic(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isOwner(userId) || isManager())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'purok', 'updatedAt']);
+      allow delete: if false;
+
+      // Isolated PII subcollection
+      match /private/{infoDocId} {
+        allow get: if isValidId(userId) && isValidId(infoDocId) && infoDocId == 'info' && (isOwner(userId) || isManager());
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(infoDocId)
+          && infoDocId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivate(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(infoDocId)
+          && infoDocId == 'info'
+          && (isOwner(userId) || isManager())
+          && isValidUserPrivate(incoming(), userId)
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'streetAddress', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    // Barangay Document Requests
+    match /documentRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        existing().residentUid == request.auth.uid || isManager() || isDeveloper()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.residentUid == request.auth.uid ||
+        ('managerUids' in resource.data && request.auth.uid in resource.data.managerUids) ||
+        isDeveloper()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidDocumentRequest(incoming(), requestId)
+        && incoming().residentUid == request.auth.uid
+        && incoming().status == 'Submitted'
+        && incoming().paymentStatus in ['Unpaid', 'Pending Verification', 'Waived']
+        && incoming().staffRemarks == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          !exists(/databases/$(database)/documents/portalConfig/public)
+            ? incoming().managerUids.size() == 0
+            : incoming().managerUids == get(/databases/$(database)/documents/portalConfig/public).data.managerUids
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidDocumentRequest(incoming(), requestId)
+        && incoming().residentUid == existing().residentUid
+        && incoming().requestId == existing().requestId
+        && incoming().controlNumber == existing().controlNumber
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isManager()
+            && incoming().managerUids == existing().managerUids
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paymentStatus', 'staffRemarks', 'updatedAt'
+            ])
+          ) || (
+            isDeveloper()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'managerUids', 'updatedAt'
+            ])
+          ) || (
+            existing().residentUid == request.auth.uid
+            && incoming().managerUids == existing().managerUids
+            && !(existing().status in ['Completed', 'Cancelled'])
+            && (
+              // Action 1: Resident submits e-wallet payment reference
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['paymentMethod', 'paymentReference', 'paymentStatus', 'updatedAt'])
+                && incoming().paymentMethod in ['GCash', 'Maya', 'Cash on Pickup']
+                && incoming().paymentStatus in ['Unpaid', 'Pending Verification']
+              ) ||
+              // Action 2: Resident cancels while still Submitted
+              (
+                existing().status == 'Submitted'
+                && incoming().status == 'Cancelled'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if (isManager() || isDeveloper()) && isValidId(requestId);
+    }
+
+    // Real-Time Barangay Announcements (public civic board)
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId);
+      allow list: if true;
+      allow create: if isManager()
+        && isValidId(announcementId)
+        && isValidAnnouncement(incoming(), announcementId)
+        && incoming().authorUid == request.auth.uid
+        && incoming().publishedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isManager()
+        && isValidId(announcementId)
+        && isValidAnnouncement(incoming(), announcementId)
+        && incoming().announcementId == existing().announcementId
+        && incoming().authorUid == existing().authorUid
+        && incoming().publishedAt == existing().publishedAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'summary', 'affectedAreas', 'scheduleLabel', 'priority', 'updatedAt'
+        ]);
+      allow delete: if isManager() && isValidId(announcementId);
+    }
+
+    // Resident Notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (
+        existing().recipientUid == request.auth.uid || isManager()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.recipientUid == request.auth.uid || isDeveloper()
+      );
+      allow create: if isManager()
+        && isValidId(notificationId)
+        && isValidNotification(incoming(), notificationId)
+        && incoming().isRead == false
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming(), notificationId)
+        && incoming().notificationId == existing().notificationId
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().createdAt == existing().createdAt
+        && (isOwner(existing().recipientUid) || isManager())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isManager() && isValidId(notificationId);
+    }
+  }
+}

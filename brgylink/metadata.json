@@ -1,0 +1,8 @@
+{
+  "name": "BrgyLink",
+  "description": "Online barangay document request hub, smartphone ID verification, e-wallet fee drop, real-time status tracking, and community announcement board.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
